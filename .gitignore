@@ -2,3 +2,8 @@
 cookies.txt
 cookies.txt.backup
 cookie_update.log
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class

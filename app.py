@@ -1,10 +1,11 @@
 import os
 from openai import OpenAI
 import streamlit as st
-from youtube_transcript_api import YouTubeTranscriptApi
+from youtube_transcript_api import YouTubeTranscriptApi, NoTranscriptFound, TranscriptsDisabled
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from dotenv import load_dotenv
 import re
+import yt_dlp
 
 def load_environment():
     """Load environment variables"""
@@ -48,51 +49,103 @@ def extract_video_id(youtube_url):
     
     raise ValueError("Could not extract video ID from URL")
 
+def transcribe_audio_with_groq(video_url, video_id):
+    """Transcribe audio using Groq's Whisper model."""
+    status_text = st.empty()
+    progress = st.progress(0)
+
+    try:
+        status_text.text("📥 Downloading audio...")
+        progress.progress(10)
+
+        audio_filename = f"{video_id}.mp3"
+        audio_filepath = os.path.join(os.path.dirname(__file__), audio_filename)
+
+        ydl_opts = {
+            'format': 'bestaudio/best',
+            'postprocessors': [{
+                'key': 'FFmpegExtractAudio',
+                'preferredcodec': 'mp3',
+                'preferredquality': '192',
+            }],
+            'outtmpl': audio_filepath,
+            'quiet': True,
+            'noplaylist': True
+        }
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([video_url])
+
+        progress.progress(50)
+        status_text.text("🎤 Transcribing audio with Whisper...")
+
+        with open(audio_filepath, "rb") as audio_file:
+            transcription = groq_client.audio.transcriptions.create(
+                model="whisper-large-v3",
+                file=audio_file,
+            )
+
+        progress.progress(90)
+        status_text.text("✅ Transcription complete!")
+
+        # Whisper via Groq doesn't specify language, so we assume English
+        # or treat it as language-agnostic for summarization.
+        return transcription.text, "en"
+
+    except Exception as e:
+        st.error(f"Error during audio transcription: {str(e)}")
+        return None, None
+    finally:
+        if 'audio_filepath' in locals() and os.path.exists(audio_filepath):
+            os.remove(audio_filepath)
+
 def get_transcript(youtube_url):
-    """Get transcript using YouTube Transcript API with cookies"""
+    """Get transcript using YouTube Transcript API with a fallback to audio transcription."""
     try:
         video_id = extract_video_id(youtube_url)
-        
-        # Get cookies file path
-        cookies_file = os.getenv('COOKIE_PATH', os.path.join(os.path.dirname(__file__), 'cookies.txt'))
-        
-        if not os.path.exists(cookies_file):
-            st.error("Cookie file not found. Please follow the setup instructions in the README.")
-            return None, None
-            
-        try:
-            # Read cookies from file
-            with open(cookies_file, 'r') as f:
-                cookies_content = f.read()
-                if not cookies_content.strip():
-                    st.error("Cookie file is empty. Please re-export your YouTube cookies.")
-                    return None, None
-            
-            # Get transcript with cookies
-            transcript_list = YouTubeTranscriptApi.list_transcripts(video_id, cookies=cookies_file)
-            
-            try:
-                transcript = transcript_list.find_manually_created_transcript()
-            except:
-                try:
-                    transcript = next(iter(transcript_list))
-                except Exception as e:
-                    st.error("Your YouTube cookies might have expired. Please re-export your cookies and try again.")
-                    return None, None
-            
-            full_transcript = " ".join([part['text'] for part in transcript.fetch()])
-            language_code = transcript.language_code
-            
-            return full_transcript, language_code
-                
-        except Exception as e:
-            st.error("Authentication failed. Please update your cookies.txt file with fresh YouTube cookies.")
-            st.info("Tip: Sign in to YouTube again and re-export your cookies using the browser extension.")
-            return None, None
-            
-    except Exception as e:
+    except ValueError:
         st.error("Invalid YouTube URL. Please check the link and try again.")
         return None, None
+
+    # Attempt to fetch transcript from YouTube
+    try:
+        st.text("🔎 Attempting to fetch transcript from YouTube...")
+        cookies_file = os.getenv('COOKIE_PATH', os.path.join(os.path.dirname(__file__), 'cookies.txt'))
+        
+        if not os.path.exists(cookies_file) or os.stat(cookies_file).st_size == 0:
+            cookies_file = None
+            st.info("No cookies found. Proceeding without authentication.")
+
+        transcript_list = YouTubeTranscriptApi.list_transcripts(video_id, cookies=cookies_file)
+
+        # Prioritize manual transcripts in supported languages
+        target_languages = list(get_available_languages().values())
+
+        transcript = None
+        try:
+            transcript = transcript_list.find_manually_created_transcript(target_languages)
+        except NoTranscriptFound:
+            try:
+                transcript = transcript_list.find_generated_transcript(target_languages)
+            except NoTranscriptFound:
+                # Fallback to any available transcript if no target language is found
+                try:
+                    transcript = next(iter(transcript_list))
+                except StopIteration:
+                     raise NoTranscriptFound("No transcripts available for this video.")
+
+        full_transcript = " ".join([part['text'] for part in transcript.fetch()])
+        language_code = transcript.language_code
+        st.success(f"✅ Transcript found ({language_code}).")
+        return full_transcript, language_code
+
+    except (NoTranscriptFound, TranscriptsDisabled):
+        st.warning("⚠️ No transcript found on YouTube. Falling back to audio transcription.")
+        return transcribe_audio_with_groq(youtube_url, video_id)
+    except Exception as e:
+        st.error(f"An unexpected error occurred: {str(e)}")
+        st.warning("⚠️ Falling back to audio transcription due to an error.")
+        return transcribe_audio_with_groq(youtube_url, video_id)
 
 def get_available_languages():
     """Return a dictionary of available languages"""
